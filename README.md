@@ -286,6 +286,10 @@ pwsh -File build.ps1              # build + self-test + position probe + publish
 pwsh -File build.ps1 -SkipTest    # build + publish only
 ```
 
+This fork publishes one **self-contained, uncompressed** executable (about 139 MiB on Windows x64).
+It needs no installed .NET runtime. The larger file lets the tray and dock worker map assemblies
+directly, reducing private memory compared with the compressed upstream release.
+
 `build.ps1` writes `dist\CodexStatusbar.exe`, which is what `start-monitor.bat` prefers; if `dist\`
 is empty the launcher falls back to `src\CodexStatusbar\bin\Release\net10.0-windows\`. Building does
 not modify anything outside the repository, and the overlay never writes outside
