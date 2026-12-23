@@ -348,12 +348,15 @@ internal static partial class SelfTest
         tracker.Publish(context, intermediate);
         Check("switch: a late B measurement cannot displace C", tracker.Latest == newContext, true);
         Check("switch: no new poll rate when settled", tracker.AccurateRefreshIntervalMs, 250L);
-        Check("switch: a missing icon is retried well before the 20 s safety scan",
+        Check("switch: a missing icon retries in one second",
             ComposerDockTracker.NeedsDiscovery(false, TimeSpan.FromSeconds(1)), true);
         Check("switch: a held icon does not force periodic 1 s scans",
             ComposerDockTracker.NeedsDiscovery(true, TimeSpan.FromSeconds(1)), false);
-        Check("switch: a stable icon keeps its 20 s safety scan",
-            ComposerDockTracker.NeedsDiscovery(true, TimeSpan.FromSeconds(20)), true);
+        Check("a stable icon does not trigger a fresh tree search after 20s",
+            ComposerDockTracker.NeedsDiscovery(true, TimeSpan.FromSeconds(20)), false);
+        Check("a stable icon retains a low-rate safety check",
+            ComposerDockTracker.NeedsDiscovery(true, TimeSpan.FromMinutes(2)), true);
+        RunWorkerChecks(context);
 
         // Vertical alignment is against the toolbar row's own box, not the icon: the Context icon is
         // 2.5 px below the row centre because of its own `vertical-align: middle`.

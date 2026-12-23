@@ -402,7 +402,10 @@ hide the strip.
 
 A thread change invalidates the previous coordinates and starts three fresh discovery passes.
 The first pass cannot paint: it may still see the outgoing thread. While the indicator is
-missing, discovery retries about once per second. Normal polling resumes when it returns.
+missing, discovery retries about once per second. A stable toolbar reuses its Context element;
+movement, a new thread or a stale element can trigger discovery before the two-minute safety
+check. The helper queries the common editor classes directly and rate-limits the fallback walk
+for other class combinations.
 
 The composer card is identified structurally — it is the ControlView parent of the `ProseMirror`
 contenteditable — and the model selector by its pattern rather than its name, because its
@@ -877,8 +880,14 @@ identifies the project correctly.
 
 ## 10. Lifecycle — why nothing has to be started by hand
 
-The published program is one process with two jobs: a **watcher** that follows the Codex Desktop
-process, and the **overlay**, which only exists while there is something to dock to.
+One executable runs the tray, overlay and session monitor. When a Codex window needs positioning,
+it launches a second copy with `--dock-worker` for read-only UI Automation. This is expected:
+the helper never opens a tray icon, a session log or a network listener.
+
+The helper exits after five seconds without a target or when the parent exits. The parent checks
+the helper's private bytes about once per second while active and recycles it at 128 MiB. This
+is a recycle threshold, not a hard limit on the combined processes. A lost or unresponsive helper
+is replaced automatically; positioning can briefly disappear, but TPS and cache tracking continue.
 
 ```
 Windows logon

@@ -114,6 +114,12 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args.Length > 0 && args[0] == "--dock-worker")
+        {
+            return args.Length == 2 && int.TryParse(args[1], out var parent) && parent > 0
+                ? DockWorker.Run(parent) : 2;
+        }
+
         CommandLineOptions options;
         try
         {
