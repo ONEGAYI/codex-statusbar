@@ -239,8 +239,8 @@ internal static class SessionPathResolver
 }
 
 /// <summary>
-/// One immutable view of the active conversation. Every numeric member is official Codex data;
-/// nothing is estimated. Optional members default so existing probe JSON keeps deserialising.
+/// One immutable view of the active conversation. Counts are official; tool input timing is
+/// estimated from rollout timestamps. Optional members default for existing probes.
 /// </summary>
 internal sealed record TokenSnapshot(
     string ThreadId,
@@ -274,9 +274,12 @@ internal sealed record TokenSnapshot(
     long MergedModelElapsedMs = 0,
     IReadOnlyList<string>? ModelIntervals = null,
     string Carrier = "none",
-    int DedupIgnored = 0)
+    int DedupIgnored = 0,
+    bool TpsEstimated = false)
 {
-    public double? CacheHitPercent => MetricFormat.CacheHitPercent(InputTokens, CachedInputTokens);
+    internal bool OnlyDatabaseTotal => BaselineSource == "state-db" && Carrier == "none";
+    internal long DisplayTotal => OnlyDatabaseTotal ? TotalTokens : InputTokens + OutputTokens;
+    public double? CacheHitPercent => OnlyDatabaseTotal ? null : MetricFormat.CacheHitPercent(InputTokens, CachedInputTokens);
 
     /// <summary>Cache-hit rate as a plain number for the layout code (0 when undefined).</summary>
     public double CacheHitPercentValue => CacheHitPercent ?? 0d;
@@ -716,8 +719,8 @@ internal sealed class CodexIpcActiveThreadMonitor : IDisposable
 ///
 /// The active thread comes from the IPC <c>conversationId</c>. Restart recovery reads only the last
 /// 4 MB of that thread's rollout and then tracks appends from that byte offset. If the IPC is down,
-/// the most recently viewed non-archived thread from state_5.sqlite is used instead — never an
-/// aggregate across all of ~/.codex.
+/// prefer Desktop's persisted local route. Recency alone cannot distinguish the visible
+/// conversation from a busy worker or another desktop thread.
 /// </summary>
 internal sealed class TokenLogMonitor : IDisposable
 {
@@ -741,6 +744,7 @@ internal sealed class TokenLogMonitor : IDisposable
     private DateTime _nextReaderSearchUtc;
     private bool _needsDiscovery;
     private bool _watcherFailed;
+    private string? _lastDesktopRoute;
 
     // Resolved once: enumerating processes on every poll would be wasteful, and the client's PID
     // and package version do not change while it runs.
@@ -822,12 +826,15 @@ internal sealed class TokenLogMonitor : IDisposable
         {
             // Pinned to one conversation: never follow another.
         }
-        else if (forceFullScan
-            || _selectedThreadId is null
-            || DateTime.UtcNow - _lastStateDatabaseQueryUtc > StateDatabaseRefreshInterval)
+        else
         {
-            // No IPC route (or none yet): state_5.sqlite recency order is the documented fallback.
-            SelectFromStateDatabase();
+            var route = StateDatabase.TryReadDesktopRoute(_stateDatabasePath);
+            if (forceFullScan || route != _lastDesktopRoute || _selectionSource == "ipc"
+                || DateTime.UtcNow - _lastStateDatabaseQueryUtc > StateDatabaseRefreshInterval)
+            {
+                _lastDesktopRoute = route;
+                SelectFromStateDatabase(route);
+            }
         }
 
         if (_selectedThreadId is null)
@@ -995,7 +1002,22 @@ internal sealed class TokenLogMonitor : IDisposable
             return;
         }
 
-        SwitchActiveLog(FindRolloutPath(threadId, requireDesktopRoot: !IsForcedPin), threadId, source);
+        var record = TryReadStateRecord(threadId);
+        var path = record?.RolloutPath;
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            path = FindRolloutPath(threadId, requireDesktopRoot: false);
+        }
+
+        if (!IsForcedPin && (path is not null ? !IsRootDesktopSession(path)
+            : record is not null && !StateDatabase.IsDesktopRoot(_stateDatabasePath, threadId)))
+        {
+            // Do not present a rejected child as a DB-only thread with partial counters.
+            SelectFromStateDatabase(StateDatabase.TryReadDesktopRoute(_stateDatabasePath));
+            return;
+        }
+
+        SwitchActiveLog(path, threadId, source, record);
     }
 
     /// <summary>Maps a thread id to its rollout file by searching ~/.codex/sessions recursively.</summary>
@@ -1030,10 +1052,17 @@ internal sealed class TokenLogMonitor : IDisposable
         threadId.Length is >= 8 and <= 64
         && threadId.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '_');
 
-    private void SelectFromStateDatabase()
+    private void SelectFromStateDatabase(string? route)
     {
         _lastStateDatabaseQueryUtc = DateTime.UtcNow;
-        var record = StateDatabase.TryReadMostRecentThread(_stateDatabasePath);
+        bool Eligible(StateThreadRecord row) => File.Exists(row.RolloutPath)
+            ? IsRootDesktopSession(row.RolloutPath!)
+            : StateDatabase.IsDesktopRoot(_stateDatabasePath, row.Id);
+
+        var record = route is null ? null :
+            StateDatabase.TryReadDesktopThread(_stateDatabasePath, route, Eligible);
+        var source = record is null ? "sqlite-fallback" : "desktop-route";
+        record ??= StateDatabase.TryReadDesktopThread(_stateDatabasePath, null, Eligible);
         if (record is null || string.IsNullOrWhiteSpace(record.Id))
         {
             return;
@@ -1041,13 +1070,11 @@ internal sealed class TokenLogMonitor : IDisposable
 
         if (_selectedThreadId?.Equals(record.Id, StringComparison.OrdinalIgnoreCase) == true)
         {
+            _selectionSource = source;
             return;
         }
 
-        var path = !string.IsNullOrWhiteSpace(record.RolloutPath) && File.Exists(record.RolloutPath)
-            ? record.RolloutPath
-            : FindRolloutPath(record.Id);
-        SwitchActiveLog(path, record.Id, "sqlite-fallback", record);
+        SwitchActiveLog(File.Exists(record.RolloutPath) ? record.RolloutPath : null, record.Id, source, record);
     }
 
     private static bool IsRootDesktopSession(string path)
@@ -1060,7 +1087,9 @@ internal sealed class TokenLogMonitor : IDisposable
                 static string? Text(JsonElement obj, string key) =>
                     obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() : null;
                 // The recovery scan must not pick a newer worker with an inherited Desktop originator.
-                return string.Equals(Text(payload, "originator"), "Codex Desktop", StringComparison.OrdinalIgnoreCase)
+                var origin = Text(payload, "originator");
+                return (string.Equals(origin, "Codex Desktop", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(origin, "codex_work_desktop", StringComparison.OrdinalIgnoreCase))
                     && Text(payload, "thread_source") != "subagent"
                     && string.IsNullOrEmpty(Text(payload, "agent_path"))
                     && string.IsNullOrEmpty(Text(payload, "agent_role"))
@@ -1216,7 +1245,8 @@ internal sealed class TokenLogMonitor : IDisposable
             tracker?.MergedModelElapsedMs ?? 0,
             intervals,
             state?.Carrier ?? "none",
-            dedupIgnored);
+            dedupIgnored,
+            tracker?.HasEstimatedTiming == true);
         return _lastSnapshot;
     }
 
@@ -1311,14 +1341,7 @@ internal static class HeadlessRunner
         if (string.IsNullOrWhiteSpace(options.ForcedThreadId))
         {
             var route = routeMonitor.GetStatus();
-            if (!string.IsNullOrWhiteSpace(route.ThreadId))
-            {
-                monitor.PreferredThreadId = route.ThreadId;
-            }
-            else if (!route.IsConnected)
-            {
-                monitor.PreferredThreadId = null;
-            }
+            monitor.PreferredThreadId = route.ThreadId;
         }
 
         var snapshot = monitor.Poll();
