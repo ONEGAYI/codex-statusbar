@@ -40,24 +40,24 @@ next to the Codex window using public Win32 APIs.
 
 ```
 turn_tps = 1000 × Σ(official output_tokens of the turn's model responses)
-                ÷ |union of the turn's Reasoning and AgentMessage item windows|
+                ÷ |union of reasoning, reply and tool-argument windows in ms|
 ```
 
-In words: **official output tokens divided by the time the model actually spent emitting
-output.** Only `Reasoning` and `AgentMessage` item windows count. `CommandExecution`,
-`FileChange`, `McpToolCall`, `WebSearch`, `UserMessage`, `ImageView` durations are **excluded by
-construction** — no tool execution, no user think time, no queue time, no whole-turn wall clock
-ever enters the denominator.
+Generating a tool request is model output. Running that request is not. For example, if the
+model spends 1 s writing a reply and 3 s generating a command, and the command runs for 30 s,
+400 output tokens give **100 tok/s**, not 400 tok/s or 12 tok/s. Overlapping windows count once.
 
-**The denominator is an interval union, not a sum.** `Reasoning` and `AgentMessage` windows can
-overlap or touch, and the merged length is what counts: two windows covering `[0 s,5 s]` and
-`[4 s,10 s]` are **10 s** of model activity, not `5 + 6 = 11 s`. Tool windows are never merged in,
-so a tool call sitting *between* two model windows does not bridge them.
+* Text and reasoning use `AgentMessage` and `Reasoning` item timestamps.
+* For `function_call` and `custom_tool_call`, estimate the interval from the response item's
+  `internal_chat_message_metadata_passthrough.create_time` (epoch seconds) to its rollout
+  `timestamp`. The estimate can include transport and recording latency. Tool results and
+  execution durations do not contribute windows.
+* Without a usable creation time, start at a preceding same-turn boundary (turn start,
+  completed item, returned result, or preceding call in a batch). This can include request
+  latency. Never bridge from a prior response over an unknown wait. With no usable pair of
+  timestamps the rate stays `--` for the turn rather than dividing by text time alone.
 
-This is **not** an estimate and **not** a character-count proxy — the numerator is always an
-official token count and the denominator is always measured model time. It is also not
-byte-identical to the speed you would measure off the raw SSE stream, so it is described as
-*model throughput derived from official token usage* rather than as being mathematically exact.
+The stream comparison below predates tool-input timing and does not measure its accuracy.
 
 **Measured accuracy.** `tools/groundtruth_tps.mjs` starts its own app-server with
 `experimentalRawEvents`, runs varied turns, and for each turn records both the speed measured
@@ -78,11 +78,8 @@ whose entire model window was **18 ms** — there the resolution of the timing s
 formula, is the limit. Practical consequence: treat any reading whose model window is under about
 0.5 s as noisy; the expanded panel and the debug log both print the window length so you can judge.
 
-**Token semantics, verified.** `output_tokens` is everything the model emitted, and
-`reasoning_output_tokens` is a **subset** of it, so `visible = output − reasoning`. The numerator
-therefore includes the hidden reasoning tokens, and the denominator includes the `Reasoning`
-window, so both sides cover the same span. Checked on every measured turn
-(`reasoning_output_tokens <= output_tokens` held in all 14).
+**Output tokens** include reasoning and generated tool inputs. Subtracting only
+`reasoning_output_tokens` does not give the number of visible reply tokens.
 
 * The numerator is **always an official token count**. Tokens are never estimated from
   characters, and no tokenizer is used anywhere in this project.
@@ -90,18 +87,17 @@ window, so both sides cover the same span. Checked on every measured turn
   far**; it advances every time a model response completes.
 * `last_turn_tps` (`Last completed TPS`) is the final value of the turn that just finished. It is
   **retained after generation stops** — the strip does not reset to `--`.
-* Successive samples are smoothed with an EMA (`alpha = 0.35`, under ~3 samples of lag) so the
-  number does not jitter on response boundaries.
-* A leading `~` (`⚡ ~192 tok/s`) marks a value that is *held*: generation has moved on (a tool
-  call completed, or more model time accrued) since the value was measured.
+* The strip shows the cumulative ratio at each new usage reading, without smoothing.
+* `≈68 tok/s` indicates estimated timing. While held, `~` takes precedence; the details and
+  `TPS estimated` diagnostic still identify an estimate.
+* A leading `~` (`⚡ ~192 tok/s`) marks a *held* value. While a new turn has no sample,
+  the same conversation's previous reading stays visible. A tool call or pending response
+  can also leave a reading held.
 * If it cannot be computed it is `--`. A non-finite, zero or negative value is `--`, and a ratio
   above 100 000 tok/s is refused outright rather than displayed. **Nothing is ever fabricated.**
 
-**Why there is no raw streaming delta.** Codex Desktop persists no streaming deltas: the rollout
-JSONL contains `item_completed` records only (`item_updated` / `agent_message_delta` do not exist
-as persisted records), and the desktop's own `codex app-server` is stdio-bound to the Electron
-main process, so an external process cannot join its event stream. `item_completed` does carry
-`started_at_ms` / `completed_at_ms`, which is the official per-item model-output window used above.
+The rollout contains completed items, not the individual streaming deltas needed for a
+per-token measurement.
 
 **TPS state machine.** `idle` → `waiting` → `generating` → `completed`, reported verbatim in the
 debug log:
@@ -109,7 +105,7 @@ debug log:
 | state | what the strip shows |
 |---|---|
 | `idle` — no turn seen yet | `-- tok/s` |
-| `waiting` — new turn, no model output yet | `-- tok/s` (never the previous turn's value) |
+| `waiting` — no measurement yet for this turn | the same conversation's previous value with `~`, or `-- tok/s` |
 | `generating` — model output measured, turn live | the live value, updated per response |
 | `generating`, tool running | the last model value is **kept**, never `0 tok/s` |
 | `completed` — turn finished | the turn's final value, retained |
@@ -170,10 +166,10 @@ never `NaN`, never `0%`.
 
 | metric | primary source | recovery / fallback source |
 |---|---|---|
-| TPS | rollout `event_msg/item_completed` (`started_at_ms`, `completed_at_ms`) + per-response official `output_tokens` | none — `--` if unavailable |
+| TPS | item windows and tool request timestamps + official `output_tokens` | same-turn timing boundary or `--` |
 | Total | rollout cumulative usage (`input + output`) | `state_5.sqlite` → `threads.tokens_used` |
 | Cache | rollout cumulative usage (`cached_input_tokens`, `input_tokens`) | none |
-| **which conversation is active** | **`\\.\pipe\codex-ipc` broadcast `thread-stream-following-changed` → `conversationId`** | `state_5.sqlite` → `threads` ordered by `recency_at_ms` |
+| **Active conversation** | `codex-ipc` → `thread-stream-following-changed` → `conversationId` | saved local desktop route, then eligible roots by recency |
 | TTFT / turn duration | rollout `event_msg/task_complete` (`time_to_first_token_ms`, `duration_ms`) | none |
 
 Every source is opened **read-only**. Session files are never modified. No network access, no
@@ -224,17 +220,24 @@ Two measured traps, both fixed and pinned by the self-test:
 * Recovery streams each window in 64 KiB chunks rather than allocating the window. Records
   larger than 32 MiB are skipped with an `oversized-rollout-record` warning so they cannot
   block recovery of surrounding usage.
-* Baseline startup restores the active thread from the IPC broadcast (Codex sends it immediately
-  on connect), so a monitor restart lands on the right conversation.
 * Change notifications are deduplicated by path and capped at 256 pending paths. An overflow
   requests discovery if no session is selected. The selected file is checked once per poll even
   if a notification was lost.
+* When a switch lands inside a long turn, TPS uses only complete responses after the first
+  observed usage boundary and marks the result as an estimate. If the tail has no usable
+  sample, the TPS search can widen to 16 MB. Cumulative output deltas always compare
+  readings from the same usage carrier.
+* A pin or IPC selection takes precedence. Otherwise the monitor reads `desktop-last-route-v1`
+  from the same profile's `.codex-global-state.sqlite`. One unambiguous `/local/<id>` route
+  can select an idle chat over a busier one. If missing or ambiguous, it checks non-archived
+  rows in `state_5.sqlite` by recency, validating the first rollout record. Workers can share
+  their parent's originator, so the source and agent fields matter too.
 
 ### Failure behaviour
 
 | situation | behaviour |
 |---|---|
-| Codex not started / `codex-ipc` absent | reconnects with exponential backoff (350 ms → 5 s), no busy-loop; falls back to `state_5.sqlite` and reports `active-thread-source = sqlite-fallback` |
+| `codex-ipc` absent | reconnect with backoff (350 ms → 5 s); try `desktop-route`, then `sqlite-fallback` |
 | Codex restarts / Electron reloads | the pipe disappears and is re-created; the monitor reconnects on its own and flips back to `active-thread-source = ipc` |
 | `initialize` fails or a frame is malformed | the frame is skipped, the listener reconnects; one bad message never kills the listener |
 | app-server/file unavailable | Total and Cache still work from the session file; TPS shows `--` |
@@ -392,14 +395,17 @@ Both terms are live UI Automation rectangles. **No absolute coordinate is stored
 window size, moving Codex, maximising it, moving to another monitor or changing the DPI all keep the
 strip 10 DIP from the Context control without anything being recomputed from an observation.
 
-The reference is found in a ladder, and the debug log always says which rung was used:
+In both docked and manual modes the strip hides when the composer has no Context indicator or
+UI Automation reports it offscreen. It returns automatically on a chat page with a visible
+indicator. A dialog that leaves the underlying control exposed to accessibility tools may not
+hide the strip.
 
-| level | source | how it is found |
-|---|---|---|
-| 1 | `uia-context` | the `Image` child of the composer card whose name starts `上下文用量` / `Context usage`, or whose class contains `codex-description`, or which is simply the composer's only `Image` child. **This is what runs in practice.** |
-| 2 | `uia-model` | a `Button` exposing the **ExpandCollapse** pattern, to the right of the Context indicator; its left edge stands in for the Context control's, minus the measured 20 DIP the Context indicator occupies |
-| 3 | `uia-composer` | the composer card itself, with the toolbar row derived from its bottom-right corner |
-| 4 | `window-fallback` | nothing but the Codex window rectangle, plus the same measured bottom-right DIP offsets |
+A thread change invalidates the previous coordinates and starts three fresh discovery passes.
+The first pass cannot paint: it may still see the outgoing thread. While the indicator is
+missing, discovery retries about once per second. A stable toolbar reuses its Context element;
+movement, a new thread or a stale element can trigger discovery before the two-minute safety
+check. The helper queries the common editor classes directly and rate-limits the fallback walk
+for other class combinations.
 
 The composer card is identified structurally — it is the ControlView parent of the `ProseMirror`
 contenteditable — and the model selector by its pattern rather than its name, because its
@@ -566,9 +572,8 @@ Warnings:            none
 
 Field notes:
 
-* **`Active thread source`** is `ipc` (Codex's own broadcast selected the conversation),
-  `sqlite-fallback` (the recency-ordered database did), `rollout` (a newly created rollout file
-  did) or `none`. It flips back to `ipc` automatically once the pipe is available again.
+* **`Active thread source`**: `forced` (explicit pin), `ipc`, `desktop-route` (persisted local
+  route), `sqlite-fallback` (eligible root by recency), `rollout` (new file), or `none`.
 * **`Total`** is printed as `Input + Output`, i.e. literally the documented formula, not the
   carrier's own `total_tokens` field.
 * **`Merged model elapsed ms`** is the interval *union*, and **`Model intervals`** lists the
@@ -619,9 +624,7 @@ Actual strip rect:   (1381, 1390) 312x33
 Clamped:             no
 ```
 
-`Reference source` is one of `uia-context` (normal), `uia-model`, `uia-composer` or
-`window-fallback` — so a Codex update that changes its accessibility tree is visible here instead of
-showing up as a strip that mysteriously moved. In the manual mode the same section reports the anchor
+Successful docking reports `Reference source: uia-context`. In manual mode the same section reports the anchor
 and offset instead, where `Requested` is `anchor + offset` and `Actual` is where the window really is;
 they differ only when `Clamped: yes`, and even then the saved offset is untouched. The section
 deliberately has no colon in its header so tools that parse the metric block are unaffected, and it is
@@ -681,11 +684,12 @@ CodexStatusbar.exe --hotkey-probe out.json      # Ctrl+Alt+Shift+P (fails by des
 ## 6. Verifying the numbers yourself
 
 ```
-CodexStatusbar.exe --self-test fixtures            # 296 checks over the production code (268 without fixtures)
+CodexStatusbar.exe --self-test fixtures            # include the modern and legacy rollout fixtures
 python tools\verify_metrics.py          # real conversations, raw vs derived
 python tools\make_fixtures.py           # deterministic fixtures + assertions
 python tools\verify_tail_recovery.py    # bounded-tail recovery == full parse
 python tools\compare_debug_vs_raw.py    # what the monitor PRINTED vs the raw rollout
+python tools\verify_thread_routing.py dist\CodexStatusbar.exe  # synthetic profiles; no live chats
 node tools\groundtruth_tps.mjs          # derived TPS vs streaming-delta ground truth
 node tools\probe_codex_ipc.mjs          # dump the Codex IPC broadcast vocabulary
 ```
@@ -713,8 +717,8 @@ maximises, restores and moves the Codex window and checks the strip's *real* rec
   a 5000 ms `CommandExecution` not changing the result; both carriers; five double-counting
   scenarios; the nine anchors and the 3×3 region rule; 25 resize cycles leaving the saved offset
   untouched; the display clamp never being written back; and the `CodexThemeSource` TOML rules
-  including against the real `config.toml` on this machine. **296 checks with the fixtures, 268
-  without them, currently all passing.**
+  including the active `config.toml`. Docking checks cover focus changes, missing indicators
+  and late UI Automation results from previous threads.
 * **`make_fixtures.py`** writes `fixtures\fixture-modern.jsonl` and `fixtures\fixture-legacy.jsonl`
   and asserts exact expected values. The TPS fixture is built so the answer is exact: Reasoning
   4000 ms + AgentMessage 3000 ms = 7000 ms of model output with a **5000 ms `CommandExecution`
@@ -753,10 +757,8 @@ regenerates it from *your* Codex build (see §9).
    only updates when that response completes. This is a limitation of what Codex exposes, not a
    smoothed-over guess — the alternative would be to invent a number, which this project refuses
    to do.
-2. **The `codex-ipc` pipe is an internal, undocumented Codex interface.** It is the only way to
-   learn which conversation is displayed, and OpenAI may change it. If it breaks, the strip falls
-   back to `recency_at_ms` ordering and stops following switches to *idle* conversations; totals
-   and cache stay correct.
+2. **IPC and the saved route are internal interfaces.** The saved route can lag a switch.
+   Without either signal, recency is only a best guess and may miss an idle chat.
 3. **Multi-window is not reliably supported, and is not hacked around.** Single-window behaviour is
    correct; with two Codex windows open the following applies, from the protocol itself:
    * The IPC broadcast *does* identify the window — it carries `sourceClientId` (one per window) and
@@ -798,15 +800,9 @@ regenerates it from *your* Codex build (see §9).
 12. **The eye-candy measurements are from one machine.** The halo comparison, the DPI table, the font
     comparison and the resize numbers were produced here (Windows 11, 150 % scaling, Codex
     26.928.3736.0, `--text-sm: 13px`). Re-run the probes to reproduce them on another setup.
-13. **Docking depends on Codex's accessibility tree, which Windows/Chromium only build on demand.**
-    Querying UI Automation is what makes the tree exist; the strip therefore asks for it only while
-    docked, and stops entirely in the manual modes. Measured cost with the tracker running: 31 ms of
-    CPU over 45 s, i.e. 0.069 % of one core — indistinguishable from the previous round. If Codex ever
-    ships with accessibility disabled or renames the composer's DOM, the ladder degrades to
-    `uia-composer` and then to `window-fallback`; `Reference source` in the debug log says which.
-14. **Fallback levels 3 and 4 use measured DIP offsets, not live geometry.** They were taken from one
-    real composer (150 %, light theme, sidebar expanded) and are bottom-right anchored, so they are a
-    graceful degradation rather than an equivalent. Levels 1 and 2 need no such constants.
+13. **Visibility depends on accessibility.** The indicator is recognised by its Chinese or English
+    label, or a percentage on an image with both `icon-xs` and `text-codex-description` classes.
+14. **No estimated position.** The model selector, composer or host window by itself cannot make the strip visible.
 15. **Referencing the UI Automation API costs ~9 MB of exe.** The managed UIA assemblies live in the
     Windows Desktop "WPF" profile, so the build references that profile and then prunes the WPF
     application layer (PresentationFramework and the themes/printing/ribbon assemblies, ~40 MB
@@ -884,8 +880,14 @@ identifies the project correctly.
 
 ## 10. Lifecycle — why nothing has to be started by hand
 
-The published program is one process with two jobs: a **watcher** that follows the Codex Desktop
-process, and the **overlay**, which only exists while there is something to dock to.
+One executable runs the tray, overlay and session monitor. When a Codex window needs positioning,
+it launches a second copy with `--dock-worker` for read-only UI Automation. This is expected:
+the helper never opens a tray icon, a session log or a network listener.
+
+The helper exits after five seconds without a target or when the parent exits. The parent checks
+the helper's private bytes about once per second while active and recycles it at 128 MiB. This
+is a recycle threshold, not a hard limit on the combined processes. A lost or unresponsive helper
+is replaced automatically; positioning can briefly disappear, but TPS and cache tracking continue.
 
 ```
 Windows logon
@@ -900,7 +902,7 @@ WAITING_FOR_CODEX ── Codex detected ──▶ ATTACHING ── IPC/session o
 |---|---|---|
 | `WAITING_FOR_CODEX` | the process watcher and the tray icon. No IPC reconnect loop, no rollout scan, no `state_5.sqlite` query, no UI Automation, no Codex theme polling | `状态条：Waiting` |
 | `ATTACHING` | the subsystems are started and their readiness probed: retries at 0 / 250 / 500 ms / 1 s / 2 s, then every 2 s | `状态条：Connecting` |
-| `ACTIVE` | everything — IPC conversation routing, the rollout reader, and (in dock mode) the composer tracker | `状态条：Active` |
+| `ACTIVE` | everything — IPC conversation routing, the rollout reader, and the composer tracker | `状态条：Active` |
 | `DETACHING` | teardown — overlay hidden, IPC reader stopped and its conversation forgotten, rollout reader disposed, UIA tracker off | `状态条：Detaching` |
 
 **Codex exiting never ends the process.** The watcher goes back to `WAITING_FOR_CODEX` and waits for

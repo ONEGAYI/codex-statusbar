@@ -21,6 +21,7 @@ internal sealed class RolloutReader
     private const int HeadProbeBytes = 64 * 1024;
     private const int ChunkBytes = 64 * 1024;
     private const int MaximumRecordBytes = 32 * 1024 * 1024;
+    private const long MaximumTpsRecoveryBytes = 4L * TpsRules.TailReadBytes;
 
     private ArrayBufferWriter<byte>? _pending;
     private long _readEnd;
@@ -73,7 +74,10 @@ internal sealed class RolloutReader
 
                 ReadThrough(stream, length);
 
-                if (State.HasCumulativeUsage || start == 0)
+                var tps = State.Tps;
+                var needsOlderTiming = tps.TurnId is not null && !tps.TurnItemsComplete
+                    && tps.DisplayTps is null && window < MaximumTpsRecoveryBytes;
+                if ((State.HasCumulativeUsage && !needsOlderTiming) || start == 0)
                 {
                     break;
                 }

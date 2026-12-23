@@ -97,9 +97,6 @@ internal static partial class SelfTest
         "{\"type\":\"session_meta\",\"payload\":{\"originator\":\"Codex Desktop\",\"id\":\"" + id + "\""
         + (child ? ",\"thread_source\":\"subagent\"" : "") + "}}";
 
-    private static string CountUsage(long cumulative, long output) =>
-        $"{{\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"info\":{{\"total_token_usage\":{UsageBody(20_000 + cumulative, 18_000, cumulative)},\"last_token_usage\":{UsageBody(1500, 1000, output)}}}}}}}";
-
     private static void RunRolloutNotificationChecks()
     {
         WithRolloutTestDirectory(directory =>

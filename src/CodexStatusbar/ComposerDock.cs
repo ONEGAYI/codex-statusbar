@@ -59,10 +59,33 @@ internal sealed record ComposerDockSnapshot(
         -1,
         null);
 
-    /// <summary>True when there is a real element rectangle to dock against.</summary>
+    public bool IsOffscreen { get; init; }
+
+    /// <summary>Only the actual Context indicator may enable the overlay.</summary>
     public bool HasReference =>
-        Source is ComposerReferenceSource.UiaContext or ComposerReferenceSource.UiaModel
-        && !ReferenceRect.IsEmpty;
+        Source == ComposerReferenceSource.UiaContext && !IsOffscreen && IsContextIcon(ElementName, ClassName)
+        && !ReferenceRect.IsEmpty && HasRow && ReferenceRect.Height <= RowRect.Height
+        && ReferenceRect.Top < RowRect.Bottom && ReferenceRect.Bottom > RowRect.Top;
+
+    internal static bool IsContextIcon(string name, string className)
+    {
+        if (name.StartsWith("上下文用量", StringComparison.Ordinal)
+            || name.StartsWith("Context usage", StringComparison.OrdinalIgnoreCase)
+            || name.StartsWith("Context window", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Other locales can still identify the icon by its percentage and both design
+        // tokens. Neither a generic description class nor an arbitrary Image is enough.
+        if (!name.Contains('%') || !name.Any(char.IsDigit))
+        {
+            return false;
+        }
+
+        var classes = className.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        return classes.Contains("icon-xs") && classes.Contains("text-codex-description");
+    }
 
     /// <summary>True when the toolbar row's own box is known, which is what vertical alignment uses.</summary>
     public bool HasRow => !RowRect.IsEmpty;
@@ -83,15 +106,11 @@ internal sealed record ComposerDockSnapshot(
 /// <summary>
 /// Finds and tracks the official Codex composer toolbar through UI Automation.
 ///
-/// <para><b>The ladder.</b> The Context-usage indicator is the primary reference because it is a
-/// direct child of the composer card and survived every geometry change tested (resize, maximise,
-/// restore, move). The model selector is the fallback: it is found the same way but React replaces
-/// its DOM node on relayout, so a held reference to it goes stale and it must be re-discovered.</para>
+/// <para>Only a visible Context indicator is a valid anchor. Other controls are used to
+/// measure the surrounding toolbar, never as evidence that a chat is open.</para>
 ///
-/// <para><b>Why a thread.</b> UI Automation reads cross the process boundary and can block for as
-/// long as the target application takes to answer. All UIA work therefore happens on one dedicated
-/// background thread which publishes an immutable snapshot; the overlay's UI thread only ever reads
-/// that snapshot, so a slow or wedged Codex cannot stall the strip.</para>
+/// <para>The tray process only exchanges immutable snapshots with a disposable helper.
+/// A stalled UIA provider cannot block rendering or the independent session monitor.</para>
 ///
 /// <para><b>Read-only.</b> Nothing here invokes a pattern, sets a value, or sends input. The only
 /// operations are tree walks and property reads.</para>
@@ -101,14 +120,12 @@ internal sealed class ComposerDockTracker : IDisposable
     /// <summary>ClassName Chromium gives the composer's contenteditable host.</summary>
     private const string ComposerEditorClass = "ProseMirror";
 
-    /// <summary>English and Chinese labels of the Context-usage indicator, used only as a hint.</summary>
-    private static readonly string[] ContextNameHints =
-    {
-        "上下文用量", "Context usage", "Context window", "context window"
-    };
-
-    /// <summary>Design-system class fragment on the Context indicator, a text-independent signal.</summary>
-    private const string ContextClassHint = "codex-description";
+    // Focus adds a separate ProseMirror-focused token. A substring match would also
+    // select descendants such as ProseMirror-trailingBreak.
+    internal static bool IsComposerEditor(string className) =>
+        className.Contains(ComposerEditorClass, StringComparison.Ordinal)
+        && className.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
+            .Contains(ComposerEditorClass, StringComparer.Ordinal);
 
     /// <summary>
     /// How often the fast path (re-reading the held element) runs when nothing is moving. This is the
@@ -122,14 +139,17 @@ internal sealed class ComposerDockTracker : IDisposable
     /// <summary>The slowest it may be asked to run. A request can never make this thread lazier than idle.</summary>
     private const int MaximumPollIntervalMs = (int)250;
 
-    /// <summary>A full tree walk at least this often, as a safety net against silent layout drift.</summary>
-    private static readonly TimeSpan ResyncInterval = TimeSpan.FromSeconds(20);
+    // Window changes, moves, resizes and stale references still request immediate discovery.
+    private static readonly TimeSpan ResyncInterval = TimeSpan.FromMinutes(2);
+    private const int ThreadDiscoveryPasses = 3;
 
     private readonly object _gate = new();
     private readonly Func<IntPtr> _windowProvider;
     private Thread? _thread;
     private CancellationTokenSource? _cancellation;
     private volatile ComposerDockSnapshot _latest = ComposerDockSnapshot.Empty;
+    private string? _threadId;
+    private volatile int _generation;
     private volatile bool _enabled = true;
     private long _walkCount;
     private long _fastReadCount;
@@ -144,14 +164,14 @@ internal sealed class ComposerDockTracker : IDisposable
     /// the burst ends, so an idle machine polls exactly as often as it always did.
     ///
     /// <para>Note what this does <b>not</b> change: a full tree walk still happens only when the
-    /// reference rectangle moves, when the reference is lost, or on the 20 s safety resync. The burst
-    /// raises the rate of one cross-process rectangle read, never the rate of a traversal.</para>
+    /// reference rectangle moves, when the reference is lost, or on the low-rate safety resync. The burst
+    /// raises the rate of reference checks, never the rate of a traversal.</para>
     /// </summary>
     private volatile int _pollIntervalMs = (int)PollInterval.TotalMilliseconds;
 
     /// <summary>
     /// Whether the cheap re-read path is currently usable, i.e. the loop is holding a Context element it
-    /// can re-read with one cross-process call.
+    /// can re-check without a tree traversal.
     ///
     /// <para>This is deliberately a <b>live</b> flag rather than a reading of the last published snapshot:
     /// the snapshot can still say <c>uia-context</c> for a frame or two after the element has gone, and a
@@ -186,6 +206,46 @@ internal sealed class ComposerDockTracker : IDisposable
     }
 
     public ComposerDockSnapshot Latest => _latest;
+
+    public bool HasVisibleContext(long window)
+    {
+        var snapshot = Latest;
+        // Never leave an old strip up if the host stops answering UIA calls.
+        return snapshot.WindowHandle == window && snapshot.HasReference
+            && MillisecondsSinceLastRead is >= 0 and < 1200;
+    }
+
+    // A thread switch can replace the whole composer without changing the HWND. Invalidate
+    // synchronously; a UIA call already running for the previous thread must not publish later.
+    internal int Generation => _generation;
+
+    public bool ObserveThread(string? threadId)
+    {
+        lock (_gate)
+        {
+            if (string.Equals(_threadId, threadId, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            var firstObservation = _threadId is null && _generation == 0;
+            _threadId = threadId;
+            if (firstObservation)
+            {
+                return false;
+            }
+
+            _generation++;
+            _latest = ComposerDockSnapshot.Empty;
+            _hasCheapPath = false;
+            Interlocked.Increment(ref _revision);
+            Monitor.PulseAll(_gate);
+            return true;
+        }
+    }
+
+    internal static bool NeedsDiscovery(bool hasContext, TimeSpan sinceWalk) =>
+        sinceWalk >= (hasContext ? ResyncInterval : TimeSpan.FromSeconds(1));
 
     public bool Enabled
     {
@@ -267,198 +327,201 @@ internal sealed class ComposerDockTracker : IDisposable
 
     public void Dispose()
     {
-        Thread? thread;
-        CancellationTokenSource? cancellation;
         lock (_gate)
         {
-            thread = _thread;
-            cancellation = _cancellation;
-            _thread = null;
-            _cancellation = null;
+            _cancellation?.Cancel();
+            Monitor.PulseAll(_gate);
         }
-
-        try
-        {
-            cancellation?.Cancel();
-        }
-        catch (ObjectDisposedException)
-        {
-            // Already torn down.
-        }
-
-        // Do not join: a UIA call inside the target process can outlive the cancel request, and the
-        // thread is a background thread so it cannot keep the process alive.
-        _ = thread;
-        cancellation?.Dispose();
     }
 
     private void Run(CancellationToken token)
     {
-        AutomationElement? composer = null;
-        AutomationElement? reference = null;
-        AutomationElement? model = null;
-        var lastReferenceRect = default(IntRect);
-        var walksRemaining = 2;
-        var lastWalkAt = DateTime.UtcNow;
-
-        while (!token.IsCancellationRequested)
+        using var worker = new DockWorkerClient();
+        long lastActive = 0;
+        bool inactive = true;
+        int failures = 0;
+        int previousGeneration = Generation;
+        try
         {
-            try
+            while (!token.IsCancellationRequested)
             {
-                if (!_enabled)
+                var generation = Generation;
+                var window = _enabled ? _windowProvider().ToInt64() : 0;
+                if (window == 0)
                 {
-                    Publish(ComposerDockSnapshot.Empty);
-                    reference = null;
-                    composer = null;
-                    model = null;
-                    walksRemaining = 2;
                     _hasCheapPath = false;
-                    Sleep(token);
+                    inactive = true;
+                    Publish(ComposerDockSnapshot.Empty, generation);
+                    if (!_enabled || Environment.TickCount64 - lastActive >= 5000) worker.Stop();
+                    Sleep(token, generation);
                     continue;
                 }
 
-                var hwnd = _windowProvider();
-                if (hwnd == IntPtr.Zero)
+                try
                 {
-                    Publish(ComposerDockSnapshot.Empty);
-                    reference = null;
-                    composer = null;
-                    model = null;
-                    walksRemaining = 2;
-                    _hasCheapPath = false;
-                    Sleep(token);
-                    continue;
-                }
+                    lastActive = Environment.TickCount64;
+                    var resync = Interlocked.Exchange(ref _resyncRequested, 0) != 0;
+                    var request = new DockRequest(window, generation, resync || inactive, WalkOnReferenceMove);
+                    var reply = worker.Read(request, token);
+                    failures = 0;
+                    inactive = false;
 
-                var changedWindow = _latest.WindowHandle != hwnd.ToInt64();
-                if (changedWindow)
-                {
-                    reference = null;
-                    composer = null;
-                    model = null;
-                    walksRemaining = 2;
-                }
-
-                // Fast path: re-read the held element only. One cross-process call instead of a walk.
-                var fastRect = default(IntRect);
-                var hadContextReference = _latest.Source == ComposerReferenceSource.UiaContext;
-                var lostReference = false;
-                if (reference is not null)
-                {
-                    if (TryReadRect(reference, out fastRect))
+                    // A switch on the same HWND can leave the departing editor visible for one pass.
+                    if (generation != previousGeneration)
                     {
-                        Interlocked.Increment(ref _fastReadCount);
-                        Interlocked.Exchange(ref _lastReadTicks, Environment.TickCount64);
+                        previousGeneration = generation;
+                    }
+                    else if (_enabled && _windowProvider().ToInt64() == window)
+                    {
+                        Accept(reply, generation);
                     }
                     else
                     {
-                        reference = null;
-                        lostReference = true;
+                        inactive = true;
+                        _hasCheapPath = false;
+                        Publish(ComposerDockSnapshot.Empty, generation);
                     }
                 }
-
-                if (!fastRect.IsEmpty && fastRect != lastReferenceRect && WalkOnReferenceMove)
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { break; }
+                catch (Exception error) when (error is IOException or InvalidOperationException or TimeoutException
+                    or System.ComponentModel.Win32Exception or System.Text.Json.JsonException or InvalidDataException)
                 {
-                    // The layout moved. Two walks, not one: the Context indicator's own rectangle is
-                    // updated before its siblings', so a single walk taken as soon as the reference
-                    // moves can read the *previous* composer layout for everything else. Measured at
-                    // the 1100 px sidebar breakpoint, where one walk left the left-cluster boundary at
-                    // its pre-breakpoint value (607 px instead of 880) for as long as the geometry
-                    // stayed put — the resync interval was the only thing that eventually fixed it.
-                    walksRemaining = 2;
+                    _hasCheapPath = false;
+                    Publish(ComposerDockSnapshot.Empty with { Failure = error.GetType().Name }, generation);
+                    worker.Stop();
+                    inactive = true;
+                    failures = Math.Min(failures + 1, 5);
                 }
 
-                if (Interlocked.Exchange(ref _resyncRequested, 0) != 0)
-                {
-                    walksRemaining = 2;
-                }
-
-                if (DateTime.UtcNow - lastWalkAt > ResyncInterval)
-                {
-                    walksRemaining = 2;
-                }
-
-                if (walksRemaining > 0 || lostReference || (hadContextReference && reference is null) || composer is null)
-                {
-                    var walkStarted = Environment.TickCount64;
-                    var snapshot = Walk(hwnd, ref composer, ref reference, ref model);
-                    Interlocked.Increment(ref _walkCount);
-                    Interlocked.Exchange(ref _lastWalkMilliseconds, Environment.TickCount64 - walkStarted);
-                    Interlocked.Exchange(ref _lastReadTicks, Environment.TickCount64);
-                    lastWalkAt = DateTime.UtcNow;
-                    walksRemaining--;
-                    lastReferenceRect = snapshot.ReferenceRect;
-                    Publish(snapshot);
-                }
-                else if (!fastRect.IsEmpty)
-                {
-                    lastReferenceRect = fastRect;
-                    Publish(_latest with
-                    {
-                        Source = ComposerReferenceSource.UiaContext,
-                        ReferenceRect = fastRect,
-                        WindowHandle = hwnd.ToInt64(),
-                        Failure = null
-                    });
-                }
-
-                // The live answer to "can the next iteration be a cheap re-read". Recomputed every pass
-                // from the element the loop is actually holding.
-                _hasCheapPath = reference is not null;
+                Sleep(token, generation, failures == 0 ? 0 : Math.Min(5000, 250 << failures));
             }
-            catch (ElementNotAvailableException)
+        }
+        finally
+        {
+            lock (_gate)
             {
-                _hasCheapPath = false;
-                reference = null;
-                composer = null;
-                model = null;
-                walksRemaining = 2;
+                _thread = null;
+                _cancellation?.Dispose();
+                _cancellation = null;
             }
-            catch (InvalidOperationException)
-            {
-                _hasCheapPath = false;
-                reference = null;
-                composer = null;
-                model = null;
-                walksRemaining = 2;
-            }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                Publish(ComposerDockSnapshot.Empty with { Failure = exception.GetType().Name });
-                _hasCheapPath = false;
-                reference = null;
-                composer = null;
-                model = null;
-                walksRemaining = 2;
-                Sleep(token);
-            }
-
-            Sleep(token);
         }
     }
 
-    private void Sleep(CancellationToken token)
+    internal void Accept(DockReply reply, int generation)
     {
-        var interval = TimeSpan.FromMilliseconds(_pollIntervalMs);
-        try
+        lock (_gate)
         {
-            token.WaitHandle.WaitOne(interval);
-        }
-        catch (ObjectDisposedException)
-        {
-            Thread.Sleep(interval);
+            if (generation != _generation) return;
+            if (reply.Walked)
+            {
+                Interlocked.Increment(ref _walkCount);
+                Interlocked.Exchange(ref _lastWalkMilliseconds, reply.WalkMs);
+            }
+            if (reply.FastRead) Interlocked.Increment(ref _fastReadCount);
+            if (reply.Walked || reply.FastRead)
+                Interlocked.Exchange(ref _lastReadTicks, Environment.TickCount64);
+            _hasCheapPath = reply.Snapshot.HasReference;
+            Publish(reply.Snapshot, generation);
         }
     }
 
-    private void Publish(ComposerDockSnapshot snapshot)
+    private void Sleep(CancellationToken token, int generation, int delayMs = 0)
     {
-        if (snapshot == _latest)
+        lock (_gate)
         {
-            return;
+            if (!token.IsCancellationRequested && generation == _generation)
+            {
+                Monitor.Wait(_gate, delayMs > 0 ? delayMs : _pollIntervalMs);
+            }
+        }
+    }
+
+    internal void Publish(ComposerDockSnapshot snapshot, int generation)
+    {
+        lock (_gate)
+        {
+            if (generation != _generation || snapshot == _latest)
+            {
+                return;
+            }
+
+            _latest = snapshot;
+            Interlocked.Increment(ref _revision);
+        }
+    }
+
+    // Only instantiated inside the helper. Never pass AutomationElements over the pipe.
+    internal sealed class Reader
+    {
+        private AutomationElement? _composer;
+        private AutomationElement? _reference;
+        private AutomationElement? _model;
+        private ComposerDockSnapshot _snapshot = ComposerDockSnapshot.Empty;
+        private long _window;
+        private int _generation;
+        private int _walksRemaining;
+        private int _freshPasses;
+        private long _lastWalk;
+        private long _nextFallback;
+
+        internal DockReply Read(DockRequest request)
+        {
+            if (request.Window == 0) return new(ComposerDockSnapshot.Empty, false, false, 0);
+            var now = Environment.TickCount64;
+            var changed = request.Window != _window || request.Generation != _generation;
+            if (changed || request.Resync)
+            {
+                if (request.Generation != _generation) _freshPasses = ThreadDiscoveryPasses;
+                _walksRemaining = Math.Max(_freshPasses, 2);
+                _generation = request.Generation;
+                _window = request.Window;
+                _nextFallback = 0;
+                ForgetElements();
+            }
+
+            var quick = false;
+            if (_reference is not null)
+            {
+                if (TryReadRect(_reference, out var rect) && !_reference.Current.IsOffscreen
+                    && ComposerDockSnapshot.IsContextIcon(_reference.Current.Name ?? string.Empty, _snapshot.ClassName))
+                {
+                    quick = true;
+                    if (request.WalkOnMove && rect != _snapshot.ReferenceRect) _walksRemaining = 2;
+                    _snapshot = _snapshot with { ReferenceRect = rect };
+                }
+                else
+                {
+                    ForgetElements();
+                    _walksRemaining = 2;
+                }
+            }
+
+            if (_walksRemaining == 0 && NeedsDiscovery(quick, TimeSpan.FromMilliseconds(now - _lastWalk)))
+            {
+                _walksRemaining = 1;
+                _composer = null;
+            }
+            if (_walksRemaining == 0) return new(_snapshot, false, quick, 0);
+
+            // On a thread change, re-acquire from the window while the old editor is being replaced.
+            if (_freshPasses > 0)
+            {
+                _composer = null;
+                _freshPasses--;
+            }
+            var started = Environment.TickCount64;
+            _snapshot = Walk(new IntPtr(_window), ref _composer, ref _reference, ref _model, ref _nextFallback);
+            _lastWalk = Environment.TickCount64;
+            _walksRemaining--;
+            if (!_snapshot.HasReference) _reference = null;
+            return new(_snapshot, true, quick, _lastWalk - started);
         }
 
-        _latest = snapshot;
-        Interlocked.Increment(ref _revision);
+        private void ForgetElements()
+        {
+            _composer = _reference = _model = null;
+            _snapshot = ComposerDockSnapshot.Empty;
+        }
     }
 
     // ------------------------------------------------------------------ the walk
@@ -471,7 +534,8 @@ internal sealed class ComposerDockTracker : IDisposable
         IntPtr hwnd,
         ref AutomationElement? composer,
         ref AutomationElement? reference,
-        ref AutomationElement? model)
+        ref AutomationElement? model,
+        ref long nextFallback)
     {
         var root = AutomationElement.FromHandle(hwnd);
         if (root is null)
@@ -490,7 +554,7 @@ internal sealed class ComposerDockTracker : IDisposable
             composer = null;
         }
 
-        composer ??= FindComposer(root, walker);
+        composer ??= FindComposer(root, walker, ref nextFallback);
         if (composer is null)
         {
             reference = null;
@@ -542,20 +606,8 @@ internal sealed class ComposerDockTracker : IDisposable
 
         var contextIndex = -1;
         AutomationElement? contextElement = null;
-        for (var i = 0; i < children.Count; i++)
-        {
-            if (children[i].ControlType != "Image")
-            {
-                continue;
-            }
-
-            contextIndex = i;
-            contextElement = children[i].Element;
-            break;
-        }
-
-        // Prefer the element whose label looks like the Context indicator; among Images there is
-        // normally exactly one, but if Codex adds a second icon the label decides.
+        // A thumbnail can be the only Image while the toolbar is being replaced.
+        // A generic description class also occurs on unrelated pages.
         for (var i = 0; i < children.Count; i++)
         {
             var candidate = children[i];
@@ -564,7 +616,7 @@ internal sealed class ComposerDockTracker : IDisposable
                 continue;
             }
 
-            if (LooksLikeContextUsage(candidate.Name, candidate.ClassName))
+            if (ComposerDockSnapshot.IsContextIcon(candidate.Name, candidate.ClassName))
             {
                 contextIndex = i;
                 contextElement = candidate.Element;
@@ -572,15 +624,15 @@ internal sealed class ComposerDockTracker : IDisposable
             }
         }
 
-        if (contextElement is not null && !TryReadRect(contextElement, out _))
+        var contextRect = default(IntRect);
+        if (contextElement is not null && !TryReadRect(contextElement, out contextRect))
         {
             contextElement = null;
             contextIndex = -1;
+            contextRect = default;
         }
 
         reference = contextElement;
-
-        var contextRect = contextIndex >= 0 ? children[contextIndex].Rect : default;
 
         // Model selector: a Button (possibly one level down inside a display:contents group) that
         // exposes ExpandCollapse — i.e. it opens a menu — lying to the right of the Context icon.
@@ -707,8 +759,15 @@ internal sealed class ComposerDockTracker : IDisposable
             elementClassName,
             hwnd.ToInt64(),
             contextIndex,
-            null);
+            null)
+        {
+            IsOffscreen = contextElement is null || contextElement.Current.IsOffscreen
+        };
     }
+
+    private static readonly Lazy<Condition> EditorCondition = new(() => new OrCondition(
+        new PropertyCondition(AutomationElement.ClassNameProperty, ComposerEditorClass),
+        new PropertyCondition(AutomationElement.ClassNameProperty, "ProseMirror ProseMirror-focused")));
 
     private readonly record struct ChildInfo(
         AutomationElement Element,
@@ -719,26 +778,21 @@ internal sealed class ComposerDockTracker : IDisposable
         string AutomationId,
         string ClassName);
 
-    private static bool LooksLikeContextUsage(string name, string className)
-    {
-        foreach (var hint in ContextNameHints)
-        {
-            if (name.Contains(hint, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return className.Contains(ContextClassHint, StringComparison.OrdinalIgnoreCase);
-    }
-
     /// <summary>
     /// The composer card: the ControlView parent of the ProseMirror contenteditable. The card has no
     /// AutomationId and no stable class of its own, but its editor does, and the relationship is
     /// structural rather than textual.
     /// </summary>
-    private static AutomationElement? FindComposer(AutomationElement root, TreeWalker walker)
+    private static AutomationElement? FindComposer(AutomationElement root, TreeWalker walker, ref long nextFallback)
     {
+        // Let the provider find the common classes in one operation. Only use the bounded
+        // compatibility walk for class tokens in a different order or with extra classes.
+        var editor = root.FindFirst(TreeScope.Descendants, EditorCondition.Value);
+        if (editor is not null && TryParent(walker, editor) is { } parent) return parent;
+
+        var now = Environment.TickCount64;
+        if (now < nextFallback) return null;
+        nextFallback = now + 10_000;
         var stack = new Stack<(AutomationElement Element, int Depth)>();
         stack.Push((root, 0));
         var visited = 0;
@@ -754,8 +808,9 @@ internal sealed class ComposerDockTracker : IDisposable
             while (child is not null)
             {
                 visited++;
-                if (TryReadProperties(child, out _, out _, out _, out var childClass)
-                    && string.Equals(childClass, ComposerEditorClass, StringComparison.Ordinal))
+                // Only the class is needed here. Do not read every message's text, id and
+                // control type on each search through a long conversation.
+                if (IsComposerEditor(child.Current.ClassName ?? string.Empty))
                 {
                     return TryParent(walker, child);
                 }
