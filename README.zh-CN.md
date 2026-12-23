@@ -257,6 +257,9 @@ pwsh -File build.ps1              # build + self-test + position probe + publish
 pwsh -File build.ps1 -SkipTest    # build + publish only
 ```
 
+这个 fork 默认发布**不压缩的自包含单文件**（Windows x64 约 139 MiB），无需另装 .NET 运行时。
+相比上游的压缩版，文件更大，但主进程和定位助手可以直接映射程序集，减少各自的私有内存占用。
+
 `build.ps1` 会写出 `dist\CodexStatusbar.exe`，而 `start-monitor.bat` 优先使用它；如果 `dist\` 为空，
 启动脚本会退回到 `src\CodexStatusbar\bin\Release\net10.0-windows\`。构建不会修改仓库之外的任何
 东西，覆盖窗口也从不写入 `%LOCALAPPDATA%\CodexStatusbar\` 之外的位置。
