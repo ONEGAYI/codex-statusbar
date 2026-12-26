@@ -270,6 +270,32 @@ internal static partial class SelfTest
         Check("the strip's height follows the native line box", size.Height, 33L);
         Check("the strip's width is the measured text plus padding", size.Width, 330L);
 
+        // Measured on the portrait monitor to the left of the primary display (150%).
+        // Replay the same toolbar on both sides of the desktop origin.
+        foreach (var dx in new[] { -1600, 0 })
+        {
+            var screen = new IntRect(dx, 0, 1600, 2488);
+            var monitorHost = host with { WindowBounds = screen, ExtendedFrameBounds = screen, WorkingArea = screen };
+            var card = new IntRect(dx + 466, 2318, 1105, 147);
+            var row = new IntRect(dx + 1236, 2411, 215, 42);
+            var cluster = ComposerDockTracker.MeasureLeftCluster(card, row.Top, row.Bottom,
+                [new IntRect(dx + 478, 2411, 43, 42), new IntRect(dx + 520, 2411, 105, 42)]);
+            var dock = context with
+            {
+                ComposerRect = card,
+                RowRect = row,
+                ReferenceRect = new IntRect(dx + 1206, 2420, 25, 24),
+                LeftClusterRect = cluster
+            };
+            var layout = OverlayLayoutCalculator.Calculate(new OverlayLayoutRequest(
+                monitorHost, AnchorMode.TitleBarTopRight, false, 0, false, null, 100, size, dock, 10d));
+            Check($"monitor x={dx}: right edge of the permission button", cluster.Right, dx + 625);
+            Check($"monitor x={dx}: room for the full strip", layout.State, OverlayVisualState.Collapsed);
+            Check($"monitor x={dx}: 10 DIP before Context", layout.WindowBounds.Right, dx + 1191);
+            Check($"monitor x={dx}: missing controls use the fallback reserve",
+                ComposerDockTracker.MeasureLeftCluster(card, row.Top, row.Bottom, []).IsEmpty, true);
+        }
+
         // On a 2560 px host the window estimate would put text over the model and send
         // buttons. An incomplete toolbar must stay hidden until a real control is measured.
         var desktop = host with
