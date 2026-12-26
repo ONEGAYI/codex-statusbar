@@ -26,6 +26,7 @@ internal static class CodexWindowLocator
     private const int GwlExStyle = -20;
     private const int DwmwaCaptionButtonBounds = 5;
     private const int DwmwaExtendedFrameBounds = 9;
+    private const int DwmwaCloaked = 14;
     private const int SmCxSize = 30;
     private const int SmCySize = 31;
     private const int SmCxSizeFrame = 32;
@@ -110,6 +111,9 @@ internal static class CodexWindowLocator
         out NativeRectangle value,
         int valueSize);
 
+    [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
+    private static extern int ReadDwmFlags(IntPtr window, int attribute, out uint flags, int size);
+
     public static bool TryGetForegroundCodexTarget(out CodexWindowTarget target)
     {
         target = null!;
@@ -137,6 +141,22 @@ internal static class CodexWindowLocator
         }
 
         RememberConfirmedTarget(target, processId);
+        return true;
+    }
+
+    public static bool TryGetSingleCodexTarget(int watchedPid, out CodexWindowTarget target)
+    {
+        target = null!;
+        if (watchedPid <= 0 || !IsCodexDesktopProcess((uint)watchedPid)
+            || !TryEnumerateCandidates((uint)watchedPid, out var candidates)
+            || CodexWindowClassifier.SingleHost(candidates) is not { } host
+            || !TryReadWindowInfo(host.Handle, out var info))
+        {
+            return false;
+        }
+
+        target = new CodexWindowTarget(info);
+        RememberConfirmedTarget(target, host.ProcessId);
         return true;
     }
 
@@ -278,19 +298,42 @@ internal static class CodexWindowLocator
             selectedProcessId);
     }
 
+    // A background strip must not paint over another app, even if that app covers
+    // only one end. The strip itself is a top-level window, so skip our own process.
+    public static bool IsDockExposed(CodexWindowTarget target, IntRect area) =>
+        !area.IsEmpty && ConfirmedTargets.TryGetValue(target, out var confirmed)
+        && TryEnumerateWindowSurfaces(out var windows, area)
+        && IsDockExposed(windows, area, confirmed.HostHandle, confirmed.ProcessId, (uint)Environment.ProcessId);
+
+    internal static bool IsDockExposed(
+        IReadOnlyList<WindowSurfaceCandidate> windows, IntRect area, long host, uint hostPid, uint stripPid)
+    {
+        var first = FirstSurfaceOver(windows, area, null, stripPid);
+        return first is { BoundsReadSucceeded: true }
+            && IsKnownTargetIdentityValid(host, hostPid, first.Handle, first.ProcessId)
+            && first.Bounds.ToRectangle().Contains(area.ToRectangle());
+    }
+
     internal static long? SelectUnderlyingWindowAtPoint(
         IReadOnlyList<WindowSurfaceCandidate> zOrderedCandidates,
         Point point,
         IReadOnlySet<long> ignoredHandles,
         uint ignoredProcessId)
     {
-        ArgumentNullException.ThrowIfNull(zOrderedCandidates);
         ArgumentNullException.ThrowIfNull(ignoredHandles);
+        return FirstSurfaceOver(zOrderedCandidates, new IntRect(point.X, point.Y, 1, 1),
+            ignoredHandles, ignoredProcessId)?.Handle;
+    }
 
+    private static WindowSurfaceCandidate? FirstSurfaceOver(
+        IReadOnlyList<WindowSurfaceCandidate> zOrderedCandidates, IntRect area,
+        IReadOnlySet<long>? ignoredHandles, uint ignoredProcessId)
+    {
+        ArgumentNullException.ThrowIfNull(zOrderedCandidates);
         foreach (var candidate in zOrderedCandidates)
         {
             if (candidate.Handle == 0
-                || ignoredHandles.Contains(candidate.Handle)
+                || ignoredHandles?.Contains(candidate.Handle) == true
                 || (ignoredProcessId != 0 && candidate.ProcessId == ignoredProcessId)
                 || !candidate.IsVisible
                 || candidate.IsMinimized)
@@ -298,18 +341,11 @@ internal static class CodexWindowLocator
                 continue;
             }
 
-            if (!candidate.BoundsReadSucceeded)
+            if (!candidate.BoundsReadSucceeded || (!candidate.Bounds.IsEmpty
+                && candidate.Bounds.ToRectangle().IntersectsWith(area.ToRectangle())))
             {
-                return candidate.Handle;
+                return candidate;
             }
-
-            if (candidate.Bounds.IsEmpty
-                || !candidate.Bounds.Contains(point.X, point.Y))
-            {
-                continue;
-            }
-
-            return candidate.Handle;
         }
 
         return null;
@@ -458,14 +494,16 @@ internal static class CodexWindowLocator
     }
 
     private static bool TryEnumerateWindowSurfaces(
-        out IReadOnlyList<WindowSurfaceCandidate> candidates)
+        out IReadOnlyList<WindowSurfaceCandidate> candidates, IntRect? dockArea = null)
     {
         var collected = new List<WindowSurfaceCandidate>();
         var enumerationSucceeded = EnumWindows((windowHandle, _) =>
         {
-            GetWindowThreadProcessId(windowHandle, out var processId);
             var isVisible = IsWindowVisible(windowHandle);
+            if (dockArea is not null && !isVisible) return true;
             var isMinimized = IsIconic(windowHandle);
+            if (dockArea is not null && isMinimized) return true;
+            GetWindowThreadProcessId(windowHandle, out var processId);
             if (!GetWindowRect(windowHandle, out var nativeBounds))
             {
                 collected.Add(CreateUnreadableSurfaceCandidate(
@@ -477,12 +515,20 @@ internal static class CodexWindowLocator
                 return true;
             }
 
+            // Windows on another virtual desktop can still have WS_VISIBLE.
+            var bounds = ToIntRect(nativeBounds);
+            if (dockArea is { } area && (!bounds.ToRectangle().IntersectsWith(area.ToRectangle())
+                || (ReadDwmFlags(windowHandle, DwmwaCloaked, out var cloaked, sizeof(uint)) == 0 && cloaked != 0)))
+            {
+                return true;
+            }
+
             collected.Add(new WindowSurfaceCandidate(
                 windowHandle.ToInt64(),
                 processId,
                 isVisible,
                 isMinimized,
-                ToIntRect(nativeBounds)));
+                bounds));
             return true;
         }, IntPtr.Zero);
         candidates = collected;

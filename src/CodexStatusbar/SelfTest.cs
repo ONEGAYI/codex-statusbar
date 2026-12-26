@@ -89,6 +89,7 @@ internal static partial class SelfTest
 
         Section("composer dock: UI Automation reference, native type size, responsive ladder");
         RunComposerDock(stdout);
+        RunBackgroundDock();
 
         Section("lifecycle: Codex identity, start with Windows, attach ladder");
         RunLifecycle(stdout);
@@ -460,6 +461,37 @@ internal static partial class SelfTest
         var noIcon = TokenStripForm.SplitLeadingIcon("2.4M · 95%");
         Check("a line without the glyph is untouched", noIcon.Icon.Length, 0L);
         Check("and keeps its text", noIcon.Body, "2.4M · 95%");
+    }
+
+    private static void RunBackgroundDock()
+    {
+        var strip = new IntRect(-724, 2416, 315, 33);
+        var host = new WindowSurfaceCandidate(1, 10, true, false, new IntRect(-1600, 0, 1600, 2488));
+        var other = new WindowSurfaceCandidate(2, 20, true, false, new IntRect(0, 0, 2560, 1440));
+        var cover = other with { Bounds = new IntRect(-420, 2390, 200, 80) };
+        var overlay = new WindowSurfaceCandidate(3, 30, true, false, strip);
+        bool Visible(params WindowSurfaceCandidate[] windows) =>
+            CodexWindowLocator.IsDockExposed(windows, strip, host.Handle, host.ProcessId, overlay.ProcessId);
+
+        Check("background: focus on the primary display", Visible(other, overlay, host), true);
+        Check("background: partial cover away from the centre", Visible(overlay, cover, host), false);
+        Check("background: obstruction moved behind the host", Visible(overlay, host, cover), true);
+        Check("background: minimized obstruction", Visible(cover with { IsMinimized = true }, host), true);
+        Check("background: minimized host", Visible(host with { IsMinimized = true }), false);
+        Check("background: hidden host", Visible(host with { IsVisible = false }), false);
+        Check("background: reused handle", Visible(host with { ProcessId = 20 }), false);
+        Check("background: no known host", Visible(other, overlay), false);
+        Check("background: another window of the same app", Visible(cover with { ProcessId = 10 }, host), false);
+
+        var chat = new WindowCandidateFacts(new IntPtr(1), 10, true, true, false,
+            IntPtr.Zero, 0, host.Bounds, "Chrome_WidgetWin_1");
+        var popup = chat with { Handle = new IntPtr(2), OwnerHandle = chat.Handle };
+        Check("background start: only the visible unowned host qualifies",
+            CodexWindowClassifier.SingleHost([popup, chat]) == chat, true);
+        Check("background start: two chats must not be guessed",
+            CodexWindowClassifier.SingleHost([chat, chat with { Handle = new IntPtr(3) }]) is null, true);
+        Check("background start: no visible chat",
+            CodexWindowClassifier.SingleHost([popup, chat with { IsMinimized = true }]) is null, true);
     }
 
     /// <summary>Enum-valued check; reports the names rather than the underlying numbers.</summary>
