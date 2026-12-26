@@ -104,6 +104,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     private string _effectiveThemeSource = "Windows";
     private OverlayPresentation _presentation;
     private CodexWindowTarget? _currentTarget;
+    private bool _backgroundDock;
     private ManualPlacementSnapshot? _settingsSnapshotBeforeEdit;
     private bool _saveFailureNotified;
     private TokenSnapshot? _lastSnapshot;
@@ -966,11 +967,9 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         ApplyAccurateCadence();
         EnsurePositionTimerState();
 
-        if (!_form.Visible)
+        if (!_form.Visible || _backgroundDock)
         {
-            // §16: a host that is being dragged is by definition the foreground interaction, so the
-            // strip must not wait out the idle tick before it appears. Rate limited, so this is at most
-            // a handful of extra ticks during a burst.
+            // Recheck focus and occlusion before resuming the position-only fast path.
             RequestImmediateTick();
             return;
         }
@@ -1025,7 +1024,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
     // ------------------------------------------------------- IFastPathTarget (the real window)
 
     bool IFastPathTarget.CanTrack =>
-        _form.Visible && _currentTarget is not null && _hostSampler.Window != IntPtr.Zero;
+        !_backgroundDock && _form.Visible && _currentTarget is not null && _hostSampler.Window != IntPtr.Zero;
 
     IntRect IFastPathTarget.CurrentWindowBounds => new(
         _form.Left,
@@ -1073,9 +1072,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             return;
         }
 
-        var target = new CodexWindowTarget(host);
-        _currentTarget = target;
-        PlaceStrip(target, fastPath: true);
+        // Keep the confirmed HWND/PID pair for a focus change during a resize.
+        PlaceStrip(new CodexWindowTarget(host), fastPath: true);
     }
 
     /// <summary>
@@ -1423,7 +1421,7 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             return;
         }
 
-        if (_manuallyHidden || !CodexWindowLocator.TryGetForegroundCodexTarget(out var target))
+        if (_manuallyHidden || !TryResolveOverlayTarget(out var target))
         {
             CollapseAndHide();
             UpdateManualMenuState();
@@ -1439,6 +1437,20 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
         _currentTarget = target;
         ApplyLayout(target);
         UpdateManualMenuState();
+    }
+
+    private bool TryResolveOverlayTarget(out CodexWindowTarget target)
+    {
+        _backgroundDock = !CodexWindowLocator.TryGetForegroundCodexTarget(out target);
+        if (!_backgroundDock) return true;
+
+        if (_settings.PositionMode != OverlayPositionMode.ComposerContextLeft) return false;
+
+        // Never switch hosts in the background. A tray restart can attach without
+        // a focus change only when the watched process has a single visible host.
+        return _currentTarget is null
+            ? CodexWindowLocator.TryGetSingleCodexTarget(_watcher.Current.ProcessId, out target)
+            : CodexWindowLocator.TryRefreshKnownCodexTarget(_currentTarget, out target);
     }
 
     private void RequestBackgroundPoll()
@@ -1624,6 +1636,16 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
                 CreateLayoutRequest(target.HostWindow, manualTopLeft, dock, dockedSize));
         }
 
+        if (_backgroundDock && (dock is null || !CodexWindowLocator.IsDockExposed(target, layout.WindowBounds)))
+        {
+            CollapseAndHide();
+            return;
+        }
+
+        // In the background let Windows put newly activated apps above the strip
+        // immediately, before the next visibility poll.
+        var topMost = !_backgroundDock;
+        if (_form.TopMost != topMost) _form.TopMost = topMost;
         if (layout.State == OverlayVisualState.HiddenForSpace)
         {
             _interaction.HideForSpace();
@@ -2075,6 +2097,8 @@ internal sealed class OverlayContext : ApplicationContext, IFastPathTarget
             CreateAttachmentTargets(_currentTarget),
             CapsuleSizeFor(_currentTarget));
         ApplyEditTransition(_currentTarget, transition, applyLayout: true);
+        _backgroundDock = false;
+        _form.TopMost = true;
         _form.BeginEditMode(transition.Draft.ScalePercent);
         if (!_form.Visible)
         {

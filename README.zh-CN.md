@@ -265,7 +265,8 @@ pwsh -File build.ps1 -SkipTest    # build + publish only
 东西，覆盖窗口也从不写入 `%LOCALAPPDATA%\CodexStatusbar\` 之外的位置。
 
 运行要求：Windows 10/11 x64，且 Codex Desktop 在同一用户下运行。请在 Codex Desktop 之后启动
-状态条；一旦有 Codex 窗口位于前台，它就会附着上去。
+状态条。停靠模式下，若只有一个可见的 Codex 主窗口，它在后台也能自动附着。有多个主窗口时，
+请先将 Codex 切到前台。
 
 ### 命令行
 
@@ -434,7 +435,9 @@ Anchor = TopRight      OffsetX = -24 DIP      OffsetY = +16 DIP
 
 ### 其余行为
 
-* Codex 最小化时，以及 Codex 不是前台窗口时，**隐藏**。
+* **停靠在输入框时**，切到其他应用或点击另一块屏幕，状态条仍会跟随上次激活的 Codex 窗口。
+  后台状态条被其他窗口遮挡时会隐藏，移开遮挡后自动恢复。最小化 Codex 或离开聊天页也会隐藏。
+  手动定位和固定屏幕位置仍只在 Codex 位于前台时显示。
 * **锁定即完全点击穿透（click-through）。** 锁定时同时设置 `WS_EX_TRANSPARENT` 与
   `WS_EX_NOACTIVATE`，并且 `WM_NCHITTEST` 无条件返回 `HTTRANSPARENT` —— 因此状态条的*每一个*
   像素，包括字形像素，都让鼠标抵达 Codex。仅靠基于 alpha 的命中测试是不够的：它能放行落在透明
@@ -705,7 +708,7 @@ schema，这样事件词汇表可以对着任何未来版本重新核对而不�
      而监控器以 `sourceClientId + hostId` 为键维护映射，因此它能跟踪哪个窗口在跟随哪个对话。
    * 但它跟随的是**最近发生变化**的那个窗口，因为这是广播唯一提供的顺序。它无法知道哪个 Codex
      窗口拥有操作系统焦点。
-   * 与此同时，覆盖窗口附着的是**前台** Codex 窗口的几何。所以开着两个窗口时，状态条可能贴在一个
+   * 焦点离开 Codex 后，状态条沿用上次确认的窗口。所以开着两个窗口时，状态条可能贴在一个
      窗口上，显示的却是另一个窗口的对话。
    这一点已经尽"不向用户应用里合成输入"的前提验证到了极限：第二个窗口无法以程序方式打开
    （`SetForegroundWindow` 被 Windows 阻止，所以击键无法安全投递），而且始终只观察到一个 Codex

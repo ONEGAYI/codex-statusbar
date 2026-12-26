@@ -592,7 +592,6 @@ internal sealed class ComposerDockTracker : IDisposable
             {
                 children.Add(new ChildInfo(
                     childElement,
-                    index,
                     rect,
                     childControlType,
                     childName,
@@ -666,7 +665,6 @@ internal sealed class ComposerDockTracker : IDisposable
         }
 
         // Left cluster: the rightmost toolbar-row control that sits left of the Context indicator.
-        var leftClusterRight = 0;
         var rowTop = contextRect.IsEmpty ? modelRect.Y : contextRect.Y;
         var rowBottom = contextRect.IsEmpty ? modelRect.Bottom : contextRect.Bottom;
         if (!modelRect.IsEmpty)
@@ -675,35 +673,12 @@ internal sealed class ComposerDockTracker : IDisposable
             rowBottom = Math.Max(rowBottom, modelRect.Bottom);
         }
 
-        foreach (var candidate in children)
-        {
-            if (contextIndex >= 0 && candidate.Index >= contextIndex)
-            {
-                continue;
-            }
-
-            if (candidate.Rect.IsEmpty || candidate.Rect.Height <= 1)
-            {
-                continue;   // the editor itself spans the whole card
-            }
-
-            // Only real controls count as the barrier. The composer's `display: contents` wrappers have
-            // no layout box, so Chromium synthesises a rectangle for them that is wider than any of
-            // their children — counting one would shrink the width budget by a hundred pixels or more
-            // and hide a strip that had room all along.
-            if (candidate.ControlType is not ("Button" or "Image"))
-            {
-                continue;
-            }
-
-            var overlapsRow = candidate.Rect.Bottom > rowTop && candidate.Rect.Y < rowBottom;
-            if (!overlapsRow)
-            {
-                continue;
-            }
-
-            leftClusterRight = Math.Max(leftClusterRight, candidate.Rect.Right);
-        }
+        // Chromium synthesises oversized rectangles for display:contents wrappers.
+        // Only real controls before the Context indicator can bound the strip.
+        var controls = children
+            .Take(contextIndex < 0 ? children.Count : contextIndex)
+            .Where(child => child.ControlType is "Button" or "Image")
+            .Select(child => child.Rect);
 
         var source = ComposerReferenceSource.None;
         var referenceRect = default(IntRect);
@@ -743,16 +718,7 @@ internal sealed class ComposerDockTracker : IDisposable
             referenceRect,
             modelRect.IsEmpty ? contextRect : modelRect,
             composerRect,
-            // The left cluster is recorded as a rectangle spanning from the card's left edge to the
-            // right edge of its last toolbar-row control. Its `.Right` is what the responsive policy
-            // treats as the barrier the strip must not cross.
-            leftClusterRight > composerRect.Left
-                ? new IntRect(
-                    composerRect.Left,
-                    rowTop,
-                    leftClusterRight - composerRect.Left,
-                    Math.Max(1, rowBottom - rowTop))
-                : default,
+            MeasureLeftCluster(composerRect, rowTop, rowBottom, controls),
             elementName,
             elementAutomationId,
             elementControlType,
@@ -765,13 +731,30 @@ internal sealed class ComposerDockTracker : IDisposable
         };
     }
 
+    internal static IntRect MeasureLeftCluster(
+        IntRect composerRect, int rowTop, int rowBottom, IEnumerable<IntRect> controls)
+    {
+        // Physical screen X can be negative. With no controls the cluster stays empty.
+        var right = composerRect.Left;
+        foreach (var rect in controls)
+        {
+            if (!rect.IsEmpty && rect.Height > 1 && rect.Bottom > rowTop && rect.Top < rowBottom)
+            {
+                right = Math.Max(right, rect.Right);
+            }
+        }
+
+        return right > composerRect.Left
+            ? new IntRect(composerRect.Left, rowTop, right - composerRect.Left, Math.Max(1, rowBottom - rowTop))
+            : default;
+    }
+
     private static readonly Lazy<Condition> EditorCondition = new(() => new OrCondition(
         new PropertyCondition(AutomationElement.ClassNameProperty, ComposerEditorClass),
         new PropertyCondition(AutomationElement.ClassNameProperty, "ProseMirror ProseMirror-focused")));
 
     private readonly record struct ChildInfo(
         AutomationElement Element,
-        int Index,
         IntRect Rect,
         string ControlType,
         string Name,

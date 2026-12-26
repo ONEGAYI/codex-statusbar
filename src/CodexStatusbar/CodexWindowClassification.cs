@@ -46,6 +46,12 @@ internal static class CodexWindowClassifier
         return new CodexWindowCandidateSelection(host);
     }
 
+    internal static WindowCandidateFacts? SingleHost(IReadOnlyList<WindowCandidateFacts> candidates)
+    {
+        var hosts = candidates.Where(item => item.IsCodexProcess && IsHost(item)).Take(2).ToArray();
+        return hosts.Length == 1 ? hosts[0] : null;
+    }
+
     private static bool IsHost(WindowCandidateFacts item) =>
         item.IsVisible &&
         !item.IsMinimized &&

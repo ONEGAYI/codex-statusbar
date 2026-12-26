@@ -296,7 +296,8 @@ not modify anything outside the repository, and the overlay never writes outside
 `%LOCALAPPDATA%\CodexStatusbar\`.
 
 Requirements: Windows 10/11 x64, Codex Desktop running under the same user. Start the strip after
-Codex Desktop; it will attach as soon as a Codex window is in the foreground.
+Codex Desktop. In docked mode a single visible Codex window can attach even in the background.
+With multiple windows, bring Codex to the foreground first.
 
 ### Command line
 
@@ -485,7 +486,10 @@ While docked the strip needs no adjustment at all. To move it by hand:
 
 ### Everything else
 
-* **Hides** when Codex is minimised, and when Codex is not the foreground window.
+* **Docked to the composer**, the strip stays with the last active Codex window when you switch
+  apps or click another monitor. In the background it hides if another window covers it and returns
+  when uncovered. Minimising Codex or leaving the chat also hides it. Manual and fixed positions
+  still require Codex to be in the foreground.
 * **Locked means completely click-through.** `WS_EX_TRANSPARENT` plus `WS_EX_NOACTIVATE` are both set
   while locked, and `WM_NCHITTEST` answers `HTTRANSPARENT` unconditionally — so *every* pixel of the
   strip, the glyphs included, lets the mouse reach Codex. Alpha-based hit testing alone was not enough:
@@ -770,7 +774,7 @@ regenerates it from *your* Codex build (see §9).
      which window follows which conversation.
    * But it follows the **most recently changed** window, because that is the only ordering the
      broadcast provides. It cannot know which Codex window has OS focus.
-   * Meanwhile the overlay attaches to the **foreground** Codex window's geometry. So with two
+   * Meanwhile the overlay keeps the last confirmed Codex host when focus leaves Codex. So with two
      windows the strip may sit against one window while showing the other window's conversation.
    This was verified as far as it can be without synthesising input into the user's app: a second
    window could not be opened programmatically (`SetForegroundWindow` is blocked by Windows, so the

@@ -21,18 +21,20 @@
   Restore and foreground the Codex Desktop window first (useful when it is minimised
   to tray, which is its normal state when closed).
 
+.PARAMETER CheckBackground
+  Focus another application away from the dock. Test the visible strip with
+  a temporary non-activating obstruction instead of moving the Codex window.
+
 .EXAMPLE
   pwsh -File tools\verify_overlay_attach.ps1 -Restore
 #>
 [CmdletBinding()]
 param(
     [switch]$Restore,
+    [switch]$CheckBackground,
     [int]$DeltaX = 40,
     [int]$DeltaY = 30,
-    # Poll this many seconds for the overlay to become visible. The overlay HIDES itself while Codex
-    # is not the foreground window (intended behaviour), and Windows refuses to let another process
-    # raise Codex, so an interactive "click on Codex now" window is the only way to test the visible
-    # placement.
+    # Wait for the initial foreground attachment to a visible chat.
     [int]$WaitSeconds = 0
 )
 
@@ -56,6 +58,7 @@ public class Win {
     [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint c);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int cmd);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
@@ -125,6 +128,7 @@ function Get-Pids([string]$name) {
     @(Get-Process -Name $name -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 }
 
+if ($CheckBackground) { [void][Win]::SetThreadDpiAwarenessContext([IntPtr](-4)) }
 $codexPids = @()
 foreach ($n in 'ChatGPT', 'Codex') { $codexPids += Get-Pids $n }
 if (-not $codexPids) { throw "Codex Desktop is not running (no ChatGPT.exe / Codex.exe process)." }
@@ -163,7 +167,7 @@ function Get-OverlayWindow([switch]$IncludeHidden) {
 
 $ov = Get-OverlayWindow
 if (-not $ov -and $WaitSeconds -gt 0) {
-    Write-Host "The overlay is hidden because Codex is not the foreground window." -ForegroundColor Yellow
+    Write-Host "Open a chat and make sure its toolbar is unobstructed." -ForegroundColor Yellow
     Write-Host "Click on the Codex Desktop window now — waiting up to $WaitSeconds s ..." -ForegroundColor Yellow
     $deadline = (Get-Date).AddSeconds($WaitSeconds)
     while ((Get-Date) -lt $deadline -and -not $ov) {
@@ -177,7 +181,7 @@ if (-not $ov) {
     $hidden = Get-OverlayWindow -IncludeHidden
     Write-Host "`nOverlay has no VISIBLE window right now." -ForegroundColor Yellow
     if ($hidden) {
-        Write-Host "Its window exists but is hidden (correct while Codex is not foreground):" -ForegroundColor Yellow
+        Write-Host "Its window exists but is hidden:" -ForegroundColor Yellow
         Write-Host "   $($hidden.Describe())"
         $fail = 0
         function CheckStyle([string]$name, [bool]$ok, [string]$detail) {
@@ -198,6 +202,42 @@ $fail = 0
 function Check([string]$name, [bool]$ok, [string]$detail) {
     if ($ok) { Write-Host "  OK    $name $detail" -ForegroundColor Green }
     else { Write-Host "  FAIL  $name $detail" -ForegroundColor Red; $script:fail++ }
+}
+
+if ($CheckBackground) {
+    Add-Type -AssemblyName System.Windows.Forms
+    $previous = [Win]::GetForegroundWindow()
+    if ($previous -eq $codex.Handle -or $previous -eq [IntPtr]::Zero) {
+        throw 'First focus an app that does not cover the dock, e.g. on the other monitor.'
+    }
+    function Sample-Strip {
+        $deadline = [DateTime]::UtcNow.AddMilliseconds(1200)
+        do {
+            [System.Windows.Forms.Application]::DoEvents()
+            Start-Sleep -Milliseconds 40
+        } while ([DateTime]::UtcNow -lt $deadline)
+        if ([Win]::GetForegroundWindow() -ne $previous) { throw 'Foreground changed during the test' }
+        Get-OverlayWindow
+    }
+    $visible = Sample-Strip
+    Check 'visible when focus leaves Codex' ($null -ne $visible) 'unobstructed'
+    $probe = [System.Windows.Forms.Form]::new()
+    try {
+        $probe.FormBorderStyle = 'None'
+        $probe.ShowInTaskbar = $false
+        $probe.Text = 'CodexStatusbar: partial cover'
+        # HWND_TOPMOST, SWP_SHOWWINDOW | SWP_NOACTIVATE
+        if (-not [Win]::SetWindowPos($probe.Handle, [IntPtr](-1), $ov.Left, $ov.Top, 60, $ov.Height, 0x50)) {
+            throw 'Could not show test obstruction'
+        }
+        $covered = Sample-Strip
+        Check 'hidden under a partial obstruction' ($null -eq $covered) 'overlapping'
+    } finally {
+        $probe.Dispose()
+    }
+    $restored = Sample-Strip
+    Check 'returns without refocusing Codex' ($null -ne $restored) 'unobstructed'
+    exit [int]($fail -ne 0)
 }
 
 Write-Host "`n== geometry ==" -ForegroundColor Cyan
